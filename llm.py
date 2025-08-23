@@ -1,56 +1,93 @@
-
-import json
-from typing import Any, Dict
+# llm.py — versão corrigida
+import os, json
+from typing import Any, Dict, List
 from openai import OpenAI
-from config import settings
 
-SYSTEM_PROMPT = """Você é um analista de recrutamento. Compare currículos com a vaga informada e retorne APENAS um JSON válido segundo o schema."""
+MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+client = OpenAI()
 
-USER_PROMPT_TEMPLATE = """VAGA
-Título: {job_title}
-Requisitos (JSON): {job_requirements}
+SYSTEM = (
+    "Você é um analista de RH. Compare currículos com os requisitos da vaga e "
+    "retorne apenas JSON válido com score (0-100), summary, matched_skills e score_breakdown."
+)
 
-CURRÍCULO (texto extraído)
-"""
-{resume_text}
-"""
+def _build_prompt(resume_text: str, requirements: Dict[str, Any]) -> str:
+    must = ", ".join(requirements.get("must_have", []))
+    nice = ", ".join(requirements.get("nice_to_have", []))
+    seniority = str(requirements.get("seniority") or "")
+    languages = ", ".join(requirements.get("languages", []))
+    years_min = requirements.get("years_min")
 
-TAREFAS
-1) Resuma o perfil em 5–8 linhas (experiência, senioridade, tecnologias-chave, idiomas, disponibilidade/localização).
-2) Extraia campos estruturados: nome, emails, telefones, links (LinkedIn/GitHub/portfólio), anos de experiência total e por skill, formação, certificações, idiomas.
-3) Calcule aderência por critério (0–100) com justificativa curta: must_have, nice_to_have, seniority, localização/idioma, anos de experiência, formação obrigatória, outros.
-4) Gere temperatura_final (0–100).
-Retorne **apenas** o JSON.
-"""
-
-def call_llm_analyze(resume_text: str, job_title: str, job_requirements: Dict[str, Any]) -> Dict[str, Any]:
-    if not settings.OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY não configurado.")
-    client = OpenAI(api_key=settings.OPENAI_API_KEY)
-
-    user_prompt = USER_PROMPT_TEMPLATE.format(
-        job_title=job_title or "Genérico",
-        job_requirements=json.dumps(job_requirements or {}, ensure_ascii=False),
-        resume_text=resume_text[:15000],
+    return (
+        "Avalie o currículo a seguir contra os requisitos da vaga.\n\n"
+        f"Requisitos obrigatórios: {must}\n"
+        f"Requisitos desejáveis: {nice}\n"
+        f"Seniority: {seniority}\n"
+        f"Idiomas: {languages}\n"
+        f"Experiência mínima (anos): {years_min}\n\n"
+        "Currículo (texto):\n"
+        f"{resume_text}\n\n"
+        "Responda APENAS em JSON no formato:\n"
+        "{\n"
+        '  "score": 0-100,\n'
+        '  "summary": "resumo em 3-5 linhas",\n'
+        '  "matched_skills": ["..."],\n'
+        '  "score_breakdown": {\n'
+        '     "must_have": 0-100,\n'
+        '     "nice_to_have": 0-100,\n'
+        '     "seniority": 0-100,\n'
+        '     "idiomas": 0-100,\n'
+        '     "experiencia": 0-100\n'
+        "  }\n"
+        "}"
     )
 
-    response = client.chat.completions.create(
-        model=settings.LLM_MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.2,
-        response_format={"type": "json_object"},
-    )
-
-    content = response.choices[0].message.content
+def _safe_json_loads(text: str) -> Dict[str, Any]:
     try:
-        data = json.loads(content)
-    except Exception as e:
-        start = content.find("{"); end = content.rfind("}")
-        if start >= 0 and end > start:
-            data = json.loads(content[start:end+1])
-        else:
-            raise RuntimeError(f"Falha ao parsear JSON do LLM: {e}. Conteúdo: {content[:400]}")
-    return data
+        return json.loads(text)
+    except Exception:
+        # tenta extrair o primeiro bloco {...}
+        if "{" in text and "}" in text:
+            start = text.find("{")
+            end = text.rfind("}") + 1
+            try:
+                return json.loads(text[start:end])
+            except Exception:
+                return {}
+        return {}
+
+def call_llm_analyze(resume_text: str, requirements_json: Any) -> Dict[str, Any]:
+    """
+    Retorna: { score: float, summary: str, matched_skills: list[str], score_breakdown: dict }
+    """
+    if isinstance(requirements_json, str):
+        try:
+            requirements = json.loads(requirements_json or "{}")
+        except Exception:
+            requirements = {}
+    else:
+        requirements = requirements_json or {}
+
+    prompt = _build_prompt(resume_text, requirements)
+
+    resp = client.chat.completions.create(
+        model=MODEL,
+        temperature=0.2,
+        messages=[
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+    )
+
+    content = resp.choices[0].message.content or "{}"
+    data = _safe_json_loads(content)
+
+    out = {
+        "score": float(data.get("score", 0) or 0),
+        "summary": data.get("summary", "") or "",
+        "matched_skills": data.get("matched_skills", []) or [],
+        "score_breakdown": data.get("score_breakdown", {}) or {},
+    }
+    # limitar 0..100
+    out["score"] = max(0.0, min(100.0, out["score"]))
+    return out
